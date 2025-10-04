@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gesture-to-Text Typewriter</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #282c34;
+            color: #ffffff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+        }
+        #recognizedText {
+            position: absolute;
+            top: 20px;
+            font-size: 2em;
+            font-weight: bold;
+            color: #61dafb;
+            min-height: 1.5em; /* Ensure it takes up space even when empty */
+        }
+        #drawingCanvas {
+            border: 2px solid #61dafb;
+            background-color: #3a404b;
+            cursor: crosshair;
+            touch-action: none; /* Prevent browser touch gestures */
+            width: 80vw; /* Use viewport width for responsiveness */
+            height: 70vh; /* Use viewport height for responsiveness */
+        }
+        #visualizationCanvas {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            border: 1px solid #ffffff;
+            background-color: rgba(0, 0, 0, 0.5);
+            width: 150px;
+            height: 150px;
+            pointer-events: none; /* Allow clicks to pass through */
+        }
+        #clearButton {
+            margin-top: 20px;
+            padding: 10px 20px;
+            font-size: 1em;
+            background-color: #e03b2b;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div id="recognizedText"></div>
+    <canvas id="drawingCanvas"></canvas>
+    <canvas id="visualizationCanvas"></canvas>
+    <button id="clearButton">Clear Text</button>
+
+    <script>
+        const recognizedTextEl = document.getElementById('recognizedText');
+        const drawingCanvas = document.getElementById('drawingCanvas');
+        const visualizationCanvas = document.getElementById('visualizationCanvas');
+        const clearButton = document.getElementById('clearButton');
+
+        const ctx = drawingCanvas.getContext('2d');
+        const vizCtx = visualizationCanvas.getContext('2d');
+
+        let isDrawing = false;
+        let currentStroke = []; // Stores points for the current letter being drawn
+        let lastPointerUpTime = 0; // Timestamp of the last pointerup event
+        let spaceTimeout = null;   // Timeout for adding a space after a pause
+        let lastRecognizedLetter = ''; // Stores the last recognized letter to handle uppercase spaces
+
+        // Configuration constants
+        const SPACE_DELAY_MS = 300;     // Time after pointerup to add a space for a new word
+        const PAUSE_DETECTION_MS = 250; // Time (ms) of minimal movement to detect end of a letter when pointer is down
+        
+        // --- Canvas Resizing for Responsiveness ---
+        function resizeCanvasElements() {
+            drawingCanvas.width = drawingCanvas.offsetWidth;
+            drawingCanvas.height = drawingCanvas.offsetHeight;
+            visualizationCanvas.width = visualizationCanvas.offsetWidth;
+            visualizationCanvas.height = visualizationCanvas.offsetHeight;
+            
+            // Reset drawing styles on resize
+            ctx.lineWidth = 5;
+            ctx.lineCap = 'round';
+            ctx.strokeStyle = '#aaff00'; // Neon green for main drawing
+            
+            vizCtx.lineWidth = 2;
+            vizCtx.lineCap = 'round';
+            vizCtx.strokeStyle = '#ffffff'; // White for visualization
+        }
+        // Initial call and on window resize
+        window.addEventListener('resize', resizeCanvasElements);
+        // Ensure elements are laid out before setting canvas sizes
+        setTimeout(resizeCanvasElements, 0); 
+
+
+        // --- Touchpad Event Handlers ---
+        drawingCanvas.addEventListener('pointerdown', (e) => {
+            e.preventDefault(); // Prevent scrolling/zooming on touch devices
+            isDrawing = true;
+            currentStroke = [];
+            addPointToStroke(e.clientX, e.clientY);
+
+            // Clear any pending space or letter pause timeouts
+            if (spaceTimeout) {
+                clearTimeout(spaceTimeout);
+                spaceTimeout = null;
+            }
+            if (pauseDetectionTimeout) {
+                clearTimeout(pauseDetectionTimeout);
+                pauseDetectionTimeout = null;
+            }
+        });
+
+        drawingCanvas.addEventListener('pointermove', (e) => {
+            e.preventDefault();
+            if (!isDrawing) return;
+
+            const newX = e.clientX;
+            const newY = e.clientY;
+            const lastPoint = currentStroke[currentStroke.length - 1];
+
+            // Only add point if moved sufficiently to avoid redundant data and trigger pause detection
+            // Use a small threshold (e.g., 1 pixel) to filter out jitter when stationary
+            if (!lastPoint || Math.hypot(newX - lastPoint.x, newY - lastPoint.y) > 1) {
+                addPointToStroke(newX, newY);
+                drawCurrentSegment(lastPoint, { x: newX, y: newY });
+
+                // Reset pause detection if significant movement
+                if (pauseDetectionTimeout) {
+                    clearTimeout(pauseDetectionTimeout);
+                    pauseDetectionTimeout = null;
+                }
+            } else {
+                // If little to no movement, start/continue pause detection
+                if (!pauseDetectionTimeout) {
+                    pauseDetectionTimeout = setTimeout(() => {
+                        // Pointer is still down but minimal movement detected for PAUSE_DETECTION_MS
+                        if (currentStroke.length > 1) { // Ensure there's a stroke to recognize
+                            recognizeAndDisplayLetter();
+                        }
+                        // Start a new stroke segment for the next potential letter
+                        currentStroke = [];
+                        vizCtx.clearRect(0, 0, visualizationCanvas.width, visualizationCanvas.height);
+                    }, PAUSE_DETECTION_MS);
+                }
+            }
+        });
+
+        window.addEventListener('pointerup', (e) => {
+            e.preventDefault();
+            if (!isDrawing) return;
+
+            isDrawing = false;
+            if (pauseDetectionTimeout) {
+                clearTimeout(pauseDetectionTimeout);
+                pauseDetectionTimeout = null;
+            }
+
+            // Recognize letter from the final stroke segment
+            if (currentStroke.length > 1) {
+                recognizeAndDisplayLetter();
+            }
+            currentStroke = []; // Clear for next drawing session
+            vizCtx.clearRect(0, 0, visualizationCanvas.width, visualizationCanvas.height); // Clear visualization
+
+            lastPointerUpTime = performance.now();
+
+            // Handle space logic based on delay and last recognized letter case
+            // A space is added if the finger is lifted for SPACE_DELAY_MS, UNLESS the last recognized letter was uppercase.
+            if (lastRecognizedLetter !== '' && !isUppercase(lastRecognizedLetter)) {
+                spaceTimeout = setTimeout(() => {
+                    recognizedTextEl.textContent += ' ';
+                    lastRecognizedLetter = ''; // Reset after adding space
+                }, SPACE_DELAY_MS);
+            } else {
+                // If uppercase, or no letter recognized, reset immediately (no space implied)
+                lastRecognizedLetter = '';
+            }
+        });
+
+        // --- Drawing Functions ---
+        function addPointToStroke(x, y) {
+            // Adjust coordinates relative to canvas
+            const rect = drawingCanvas.getBoundingClientRect();
+            currentStroke.push({
+                x: x - rect.left,
+                y: y - rect.top
+            });
+        }
+
+        function drawCurrentSegment(p1, p2) {
+            // Draw on main canvas
+            if (p1 && p2) { // Ensure both points exist
+                ctx.beginPath();
+                ctx.moveTo(p1.x, p1.y);
+                ctx.lineTo(p2.x, p2.y);
+                ctx.stroke();
+            }
+
+            // Draw on visualization canvas
+            vizCtx.clearRect(0, 0, visualizationCanvas.width, visualizationCanvas.height);
+            if (currentStroke.length > 1) {
+                vizCtx.beginPath();
+                
+                // Find bounding box of current stroke for centering in visualization
+                let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+                for (const p of currentStroke) {
+                    minX = Math.min(minX, p.x);
+                    minY = Math.min(minY, p.y);
+                    maxX = Math.max(maxX, p.x);
+                    maxY = Math.max(maxY, p.y);
+                }
+                const strokeWidth = maxX - minX;
+                const strokeHeight = maxY - minY;
+
+                // Determine overall scale for visualization (fit to smallest dimension with padding)
+                let overallScale = 1;
+                const padding = 0.1; // 10% padding on each side
+                const effectiveVizWidth = visualizationCanvas.width * (1 - padding * 2);
+                const effectiveVizHeight = visualizationCanvas.height * (1 - padding * 2);
+
+                if (strokeWidth > 0 && strokeHeight > 0) {
+                    overallScale = Math.min(effectiveVizWidth / strokeWidth, effectiveVizHeight / strokeHeight);
+                } else if (strokeWidth > 0) { // flat horizontal line
+                     overallScale = effectiveVizWidth / strokeWidth;
+                } else if (strokeHeight > 0) { // vertical line
+                    overallScale = effectiveVizHeight / strokeHeight;
+                } else { // single point, no meaningful drawing yet
+                    overallScale = 1; 
+                }
+                
+                // Calculate offset to center the drawing in visualization
+                const scaledStrokeWidth = strokeWidth * overallScale;
+                const scaledStrokeHeight = strokeHeight * overallScale;
+                const offsetX = (visualizationCanvas.width - scaledStrokeWidth) / 2 - (minX * overallScale);
+                const offsetY = (visualizationCanvas.height - scaledStrokeHeight) / 2 - (minY * overallScale);
+                
+                vizCtx.moveTo(currentStroke[0].x * overallScale + offsetX, currentStroke[0].y * overallScale + offsetY);
+                for (let i = 1; i < currentStroke.length; i++) {
+                    vizCtx.lineTo(currentStroke[i].x * overallScale + offsetX, currentStroke[i].y * overallScale + offsetY);
+                }
+                vizCtx.stroke();
+            }
+        }
+
+        // --- Letter Recognition Logic ---
+        function recognizeAndDisplayLetter() {
+            const letter = recognizeLetter(currentStroke);
+            if (letter) {
+                recognizedTextEl.textContent += letter;
+                lastRecognizedLetter = letter;
+            }
+            // Clear main drawing canvas after each letter recognition
+            ctx.clearRect(0, 0, drawingCanvas.width, drawingCanvas.height);
+        }
+
+        function recognizeLetter(stroke) {
+            if (stroke.length < 5) return ''; // Not enough points for a meaningful stroke
+
+            // 1. Bounding box analysis
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            for (const p of stroke) {
+                minX = Math.min(minX, p.x);
+                minY = Math.min(minY, p.y);
+                maxX = Math.max(maxX, p.x);
+                maxY = Math.max(maxY, p.y);
+            }
+            const width = maxX - minX;
+            const height = maxY - minY;
+            const aspectRatio = height > 0 ? width / height : 0;
+            const totalLength = calculateStrokeLength(stroke);
+
+            // Avoid division by zero for width/height when normalizing small/single-point strokes
+            if (width === 0 && height === 0) return ''; 
+
+            // 2. Simple Corner/Direction Change Detection (very basic)
+            let numSharpTurns = 0;
+            const turnThreshold = Math.PI / 4; // 45 degrees
+            for (let i = 2; i < stroke.length; i++) {
+                const p1 = stroke[i - 2];
+                const p2 = stroke[i - 1];
+                const p3 = stroke[i];
+
+                const vec1 = { x: p2.x - p1.x, y: p2.y - p1.y };
+                const vec2 = { x: p3.x - p2.x, y: p3.y - p2.y };
+
+                const magnitude1 = Math.hypot(vec1.x, vec1.y);
+                const magnitude2 = Math.hypot(vec2.x, vec2.y);
+
+                if (magnitude1 > 0 && magnitude2 > 0) {
+                    const dotProduct = vec1.x * vec2.x + vec1.y * vec2.y;
+                    let angle = 0;
+                    // Protect against floating point errors leading to domain error in acos
+                    const cosAngle = dotProduct / (magnitude1 * magnitude2);
+                    if (cosAngle >= -1 && cosAngle <= 1) {
+                         angle = Math.acos(cosAngle);
+                    } else {
+                        // Handle cases where cosAngle is slightly out of bounds due to precision
+                        angle = cosAngle > 1 ? 0 : Math.PI;
+                    }
+                   
+                    if (Math.abs(angle) > turnThreshold && Math.abs(angle) < (Math.PI - turnThreshold)) { // Avoid nearly straight or 180 turns
+                        numSharpTurns++;
+                    }
+                }
+            }
+
+            // Normalize stroke coordinates to a 100x100 grid for shape comparison
+            // Ensure width and height are not zero for normalization
+            const normalizedStroke = stroke.map(p => ({
+                x: (width > 0) ? (p.x - minX) / width * 100 : 50, // Default to center if width is zero
+                y: (height > 0) ? (p.y - minY) / height * 100 : 50 // Default to center if height is zero
+            }));
+
+
+            // --- Recognition Rules (simplified and improved) ---
+            // These thresholds will need fine-tuning through testing.
+            // Consider stroke direction, starting/ending points, and internal points for better accuracy.
+
+            // I: Tall and narrow, mostly vertical, minimal turns
+            if (height > width * 2 && aspectRatio < 0.5 && numSharpTurns < 2 && totalLength > 50) {
+                return 'I';
+            }
+            // L: Significant height and width, one major turn, starts top-left, ends bottom-right
+            if (height > 50 && width > 50 && numSharpTurns >= 1 && numSharpTurns <= 2 && 
+                normalizedStroke[0].y < 20 && // Starts high
+                normalizedStroke[normalizedStroke.length-1].x > 80 && normalizedStroke[normalizedStroke.length-1].y > 80 // Ends low-right
+                ) {
+                return 'L';
+            }
+            // C: Curved, width roughly equals height, open to the right
+            if (Math.abs(aspectRatio - 1) < 0.8 && totalLength / (width + height) > 0.8 && numSharpTurns < 5) {
+                const startX = normalizedStroke[0].x;
+                const endX = normalizedStroke[normalizedStroke.length - 1].x;
+                const midX = normalizedStroke[Math.floor(normalizedStroke.length / 2)].x;
+                const startY = normalizedStroke[0].y;
+                const endY = normalizedStroke[normalizedStroke.length - 1].y;
+
+                // Heuristic: Starts and ends on the right side, goes left in the middle
+                if (startX > 50 && endX > 50 && midX < 50 && Math.abs(startY - endY) < 50) {
+                    return 'C';
+                }
+            }
+            // O: Roughly square/circular bounding box, closed shape (start near end)
+            if (Math.abs(aspectRatio - 1) < 0.5 && distPx(stroke[0], stroke[stroke.length-1]) < Math.min(width, height) * 0.2 && totalLength / (width + height) > 1.5) {
+                return 'O';
+            }
+            // S: S-shaped curve, multiple turns but not sharp corners. Starts and ends on opposite sides.
+            if (Math.abs(aspectRatio - 1) < 1 && numSharpTurns >= 2 && numSharpTurns <= 8 && totalLength > 80) {
+                const startX = normalizedStroke[0].x;
+                const endX = normalizedStroke[normalizedStroke.length - 1].x;
+                const startY = normalizedStroke[0].y;
+                const endY = normalizedStroke[normalizedStroke.length - 1].y;
+                // S typically moves from top-left to bottom-right or top-right to bottom-left
+                if ((startX < 50 && endX > 50 && startY < 50 && endY > 50) ||
+                    (startX > 50 && endX < 50 && startY < 50 && endY > 50)) {
+                    return 'S';
+                }
+            }
+            // Z: Two sharp turns, generally horizontal. Starts left, goes right, then left, then right.
+            if (numSharpTurns >= 2 && numSharpTurns <= 4 && height < width * 0.8) {
+                const startX = normalizedStroke[0].x;
+                const endX = normalizedStroke[normalizedStroke.length - 1].x;
+                const midX = normalizedStroke[Math.floor(normalizedStroke.length / 2)].x;
+                const startY = normalizedStroke[0].y;
+                const endY = normalizedStroke[normalizedStroke.length - 1].y;
+                
+                // Check for zigzag pattern (L-R, R-L, L-R)
+                if (startX < 30 && endX > 70 && midX > 30 && midX < 70 && Math.abs(startY - endY) < 30) {
+                    return 'Z';
+                }
+            }
+            // V: Two sharp turns, forms a V shape. Starts high, goes low, then high.
+            if (numSharpTurns >= 1 && numSharpTurns <= 3 && height > width * 0.8) {
+                const startY = normalizedStroke[0].y;
+                const endY = normalizedStroke[normalizedStroke.length - 1].y;
+                const lowestPoint = normalizedStroke.reduce((prev, curr) => (prev.y > curr.y ? prev : curr));
+                if (startY < 50 && endY < 50 && lowestPoint.y > 80) { // Starts high, ends high, low point in middle
+                    return 'V';
+                }
+            }
+            // T: Vertical line with a horizontal stroke on top (simplified for single stroke)
+            // This is very difficult for a single continuous stroke without specific drawing order.
+            // Heuristic: Mostly vertical with some horizontal extent, often ending up high.
+            if (height > width * 1.5 && aspectRatio < 0.7 && numSharpTurns < 2) {
+                const startY = normalizedStroke[0].y;
+                const endY = normalizedStroke[normalizedStroke.length - 1].y;
+                // If it ends high and has significant vertical travel
+                if (endY < 30 && startY > 70) { // Drawn bottom to top
+                    // check for a horizontal sweep somewhere. Very basic.
+                    let hasHorizontalSegment = false;
+                    for (let i = 1; i < normalizedStroke.length; i++) {
+                        if (Math.abs(normalizedStroke[i].x - normalizedStroke[i-1].x) > 20) {
+                            hasHorizontalSegment = true;
+                            break;
+                        }
+                    }
+                    if (hasHorizontalSegment) return 'T';
+                }
+            }
+
+            // N: Two vertical-ish lines connected diagonally.
+            if (height > width * 1.2 && numSharpTurns >= 1 && numSharpTurns <= 3) {
+                const startX = normalizedStroke[0].x;
+                const endX = normalizedStroke[normalizedStroke.length - 1].x;
+                const startY = normalizedStroke[0].y;
+                const endY = normalizedStroke[normalizedStroke.length - 1].y;
+                
+                // Starts high-left, goes low-right, then high-right
+                if (startY < 30 && endY < 30 && startX < 30 && endX > 70) {
+                    let diagonalPresent = false;
+                    for (let i = 1; i < normalizedStroke.length - 1; i++) {
+                        const p = normalizedStroke[i];
+                        // Look for a point that is significantly lower than start/end Y and between start/end X
+                        if (p.y > 50 && p.x > startX && p.x < endX) {
+                            diagonalPresent = true;
+                            break;
+                        }
+                    }
+                    if (diagonalPresent) return 'N';
+                }
+            }
+
+            // M: Similar to N but wider at top, potentially more vertical lines
+            if (width > height * 0.8 && numSharpTurns >= 2 && numSharpTurns <= 5) {
+                const startX = normalizedStroke[0].x;
+                const endX = normalizedStroke[normalizedStroke.length - 1].x;
+                const startY = normalizedStroke[0].y;
+                const endY = normalizedStroke[normalizedStroke.length - 1].y;
+                
+                // Heuristic: starts high, goes low, goes high, goes low, goes high (multiple peaks/valleys)
+                // This is a very rough check, as 'M' can be drawn in many ways.
+                if (startY < 30 && endY < 30 && Math.abs(startX - endX) > 40) { // wider than N
+                    let valleys = 0;
+                    for (let i = 1; i < normalizedStroke.length - 1; i++) {
+                        // Check for points that are local minima in Y (representing valleys)
+                        if (normalizedStroke[i].y > normalizedStroke[i-1].y && normalizedStroke[i].y > normalizedStroke[i+1].y) {
+                            valleys++;
+                        }
+                    }
+                    if (valleys >= 1) return 'M'; // At least one valley is a good sign for M
+                }
+            }
+
+            // Default to empty string if no letter recognized
+            return '';
+        }
+
+        function calculateStrokeLength(stroke) {
+            let length = 0;
+            for (let i = 1; i < stroke.length; i++) {
+                length += distPx(stroke[i - 1], stroke[i]);
+            }
+            return length;
+        }
+
+        function distPx(p1, p2) {
+            return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+        }
+
+        function isUppercase(char) {
+            // Check if character is a single letter and is uppercase
+            return char.length === 1 && char >= 'A' && char <= 'Z';
+        }
+
+        // --- UI Interactions ---
+        clearButton.addEventListener('click', () => {
+            recognizedTextEl.textContent = '';
+            ctx.clearRect(0, 0, drawingCanvas.width, drawingCanvas.height);
+            vizCtx.clearRect(0, 0, visualizationCanvas.width, visualizationCanvas.height);
+            currentStroke = [];
+            lastRecognizedLetter = '';
+            if (spaceTimeout) {
+                clearTimeout(spaceTimeout);
+                spaceTimeout = null;
+            }
+            if (pauseDetectionTimeout) {
+                clearTimeout(pauseDetectionTimeout);
+                pauseDetectionTimeout = null;
+            }
+        });
+
+        // Initial setup for visualization canvas (background color)
+        vizCtx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+        vizCtx.fillRect(0, 0, visualizationCanvas.width, visualizationCanvas.height);
+
+    </script>
+</body>
+</html>
